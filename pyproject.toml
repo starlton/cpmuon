@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cpmuon"
+version = "0.1.0"
+description = "CompleteP hyperparameter transfer for Muon/AdamW hybrid optimizers: tune small, train big."
+readme = "docs/package.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Shane Tarlton" }]
+requires-python = ">=3.9"
+dependencies = ["torch>=2.1", "numpy>=1.22"]
+keywords = ["muP", "CompleteP", "Muon", "hyperparameter transfer", "optimizer", "transformer", "scaling"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+analysis = ["pandas>=1.5", "matplotlib>=3.6"]
+dev = ["pytest>=7", "pandas>=1.5", "matplotlib>=3.6"]
+
+[project.urls]
+Repository = "https://github.com/starlton/muon-completep-transfer"
+
+[tool.setuptools.packages.find]
+include = ["cpmuon*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

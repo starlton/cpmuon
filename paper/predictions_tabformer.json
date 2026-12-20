@@ -1,0 +1,22 @@
+{
+ "registered": "2026-12-13, before any TabFormer run, from the FineWeb-edu law in paper/law.json (git history records the date)",
+ "setup": "CompleteP alpha=1, Muon(Kimi)+AdamW, pre-LN GPT, batch 32 x 128 tokens, warmup 10% + cosine to 10%, depth 4 unless stated",
+ "predictions": [
+  {"id": "P1", "claim": "The 1/m width rule transfers at every training length: |width drift| < 0.25 octaves per doubling at each length tested",
+   "test": "max over lengths of |drift_mup(T)| < 0.25 (seed-averaged optima, widths 128-512, plus 1024 at 1k)"},
+  {"id": "P2", "claim": "The 1/m rule's drift does not change with training length",
+   "test": "fitted s_mup within [-0.06, +0.06]"},
+  {"id": "P3", "claim": "The 1/sqrt(m) rule under-scales at short lengths",
+   "test": "drift_spectral(1k) < -0.15"},
+  {"id": "P4", "claim": "The 1/sqrt(m) rule's drift rises with training length",
+   "test": "fitted s_spectral > +0.03"},
+  {"id": "P5", "claim": "The optimal LR falls with training length, and the fall slows",
+   "test": "fitted b_mup in [-1.3, -0.7] and q_mup > 0"},
+  {"id": "P6", "claim": "The 1/m rule's advantage over 1/sqrt(m) in tuned loss shrinks with training length",
+   "test": "tuned loss(spectral) - loss(1/m) at width 512 is > +0.01 at 1k and smaller at 8k than at 1k"},
+  {"id": "P7", "claim": "Depth transfer: with alpha=1 the optimum stays put from 4 to 16 layers",
+   "test": "|depth drift| < 0.25 octaves per doubling of depth (width 128, 1k steps)"},
+  {"id": "P8", "claim": "The law's shape carries over to a new domain: anchored on one TabFormer optimum (128w, 1k steps), the FineWeb law predicts the other TabFormer optima of the 1/m rule",
+   "test": "RMSE of predicted vs measured optimal log2 LR < 0.30 octaves over all non-edge 1/m cells"}
+ ]
+}

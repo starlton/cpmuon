@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software or its results, please cite the technical report."
+title: "cpmuon: CompleteP hyperparameter transfer for Muon/AdamW hybrid optimizers"
+authors:
+  - family-names: Tarlton
+    given-names: Shane
+version: 0.1.0
+date-released: 2026-12-19
+license: MIT
+repository-code: "https://github.com/starlton/muon-completep-transfer"
+keywords: [muP, CompleteP, Muon, hyperparameter transfer, optimizer, transformer]
+preferred-citation:
+  type: report
+  title: "Hyperparameter Transfer for Muon under CompleteP: Width, Depth, and Training Length at Small Scale"
+  authors:
+    - family-names: Tarlton
+      given-names: Shane
+  year: 2026
+  month: 12

@@ -1,0 +1,24 @@
+data/
+cpmuon_code/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+# raw notebook output folders; copy finished runs into results/<date>_<name>/
+results_*/
+*.zip
+tinyshakespeare.txt
+res_*.jsonl
+
+# LaTeX build files
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.bbl
+paper/*.blg
+paper/*.fls
+paper/*.fdb_latexmk
+paper/build.log
+dist/
+build/
+*.egg-info/
+paper/arxiv_source.tar.gz

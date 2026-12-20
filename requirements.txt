@@ -1,0 +1,11 @@
+torch>=2.2
+numpy
+pandas
+matplotlib
+jupyter
+nbformat
+nbclient
+ipykernel
+datasets      # FineWeb-edu streaming
+tokenizers    # byte-level BPE
+tiktoken      # optional: GPT-2 tokenizer

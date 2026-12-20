@@ -1,0 +1,709 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usepackage[capitalise,noabbrev]{cleveref}
+
+\newcommand{\md}{m_d}
+\newcommand{\Lm}{L_m}
+
+\title{Hyperparameter Transfer for Muon under CompleteP:\\ Width, Depth, and Training Length at Small Scale}
+\author{Shane Tarlton\\ \small Independent researcher}
+\date{December 2026 \quad (technical report)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+CompleteP extends the Maximal Update Parameterization ($\mu$P) to depth, so that hyperparameters tuned on a small model
+transfer to wider and deeper ones. It was derived and validated for AdamW. Many recent training runs instead use
+Muon, which orthogonalizes the update of each hidden weight matrix, combined with AdamW for the remaining parameters.
+We test whether CompleteP's transfer survives this optimizer swap, using 1{,}242 training runs of GPT-style models
+(1.5M--59M parameters) on FineWeb-edu. With Muon's update rescaled to match AdamW's RMS (as in the Kimi recipe), the
+standard AdamW $\mu$P width rule transfers the learning rate from width 128 to 1024: the optimum moves $+0.03$ octaves
+per width doubling, and reusing it costs at most $0.008$ in validation loss. The spectral alternative (hidden learning
+rate $\propto 1/\sqrt{\md}$) drifts by $-0.35$ octaves per doubling at 1k steps; the gap between the two rules is about
+ten times the seed-to-seed spread, although the spectral rule's practical cost is modest (mean regret 0.011). Across
+depth, CompleteP's $\alpha=1$ rule with no depth factor on Muon's learning rate transfers from 4 to 32 layers (per-seed
+drift $+0.01$ and $+0.08$), while $\alpha=\tfrac12$ drifts steadily and its blocks become lazy. Training length matters:
+the optimal learning rate falls about 0.86 octaves per doubling of training steps (1k--11k), and the Muon-paper rule's
+advantage disappears with longer training: at 1k steps the spectral rule's best loss is $0.037$ nats worse at width 512,
+by 4k steps the two rules tie, and at 8k--11k steps the spectral rule is slightly ahead (by up to $0.01$ nats; 6 of 6 seed pairs, most
+differences within seed noise). This points to training length as part of the reason recent work, using much longer runs, prescribes the spectral
+rule; decoupling weight decay from the learning rate does not explain the difference at
+1k steps. Finally, tuned NorMuon improves on Muon by about $0.01$ nats at
+depths 8 and 16 but not at depth 4 (2 seeds). We summarize width and length effects in a fitted transfer law and test it,
+with predictions registered in advance, on IBM's TabFormer credit-card transactions: 3 of 8 registered predictions held.
+The registered metric, loss on held-out users, proved nearly insensitive to the learning rate because the models memorize
+the training users. On an exploratory, unregistered metric (training users' windows, mostly unseen in training), width
+transfer at 1k--4k steps and depth transfer resemble the text results, while the training-length coefficients do not. Code, including the \texttt{cpmuon} PyTorch library, and every run's results are released.
+\end{abstract}
+
+\section{Introduction}
+
+Tuning the learning rate of a large model directly is expensive. Parameterizations such as
+$\mu$P~\citep{yang2022tp5} and its depth extensions~\citep{yang2023tp6,bordelon2023depthwise} let practitioners tune a small
+proxy and reuse its hyperparameters at scale. CompleteP~\citep{dey2025completep} is a recent depth extension that scales
+each residual branch by $L^{-1}$ and argues that this is the only depth scaling under which every layer keeps learning
+features (is not ``lazy'') as depth grows. Its rules were derived for AdamW.
+
+At the same time, Muon~\citep{jordan2024muon}, which replaces each hidden matrix's momentum update with its nearest
+semi-orthogonal matrix, has become a common alternative to AdamW for language-model pretraining. Two recipes make it
+practical at scale: rescaling the orthogonalized update by $0.2\sqrt{\max(m,n)}$ so its RMS matches AdamW's~\citep{liu2025muonscalable},
+and keeping AdamW for embeddings, normalization gains and biases. \citet{essential2025muon} showed that with this
+rescaling, Muon combined with $\mu$P transfers hyperparameters across width, with models up to four billion parameters. Whether CompleteP's depth rules
+carry over to Muon, and which width rule is right, are open: two recent analyses prescribe a different width scaling for
+Kimi-scaled Muon~\citep{qiu2025matrix,zheng2026spectral}.
+
+This report asks a practical question: \emph{for a Muon/AdamW hybrid under CompleteP, which scaling rules let a learning
+rate tuned on a small model transfer across width, depth and training length?} Our contributions are:
+
+\begin{enumerate}
+  \item An open implementation of CompleteP~\citep{eleuther2025nanogptmup} with a Muon/AdamW hybrid, including per-group
+        learning-rate, weight-decay and $\epsilon$ rules (\cref{tab:groups}) and a resumable multi-GPU sweep runner.
+  \item \textbf{Width:} with Kimi-scaled Muon, the AdamW $\mu$P table (hidden learning rate $\propto 1/\md$) transfers from width
+        128 to 1024; the spectral rule ($\propto 1/\sqrt{\md}$) does not at 1k steps; without $\mu$P the optimum moves
+        about 0.6 octaves per width doubling (\cref{sec:width}).
+  \item \textbf{Depth:} CompleteP $\alpha=1$ with no depth factor on Muon's learning rate transfers from 4 to 32 layers; a
+        2-layer proxy sits about half an octave low; $\alpha=\tfrac12$ drifts and its blocks become lazy (\cref{sec:depth}).
+  \item \textbf{Training length:} the optimal learning rate falls with training length, and the Muon-paper rule's advantage
+        over the spectral rule vanishes by 4k steps and slightly reverses by 8k--11k, a candidate explanation for the
+        disagreement with~\citep{qiu2025matrix,zheng2026spectral}; at 1k steps, weight-decay coupling is not (\cref{sec:length}).
+  \item \textbf{Muon variants:} tuned NorMuon~\citep{li2025normuon} beats Muon by about 0.01 nats at depths 8 and 16 but not at
+        depth 4; Polar Express coefficients~\citep{amsel2025polar} do not help at this scale (\cref{sec:variants}).
+  \item \textbf{A transfer law and an out-of-domain test:} one equation for the optimal learning rate against width and
+        training length (\cref{sec:law}), tested with registered predictions on synthetic credit-card transactions: 3 of 8
+        held; on an exploratory metric the width and depth parts resemble the text results and the training-length parts
+        do not (\cref{sec:tabformer}).
+  \item \textbf{\texttt{cpmuon}:} a tested PyTorch library that applies these rules to any pre-LN transformer, with exact
+        parity to the code behind every result here.
+\end{enumerate}
+
+Our models are small (at most 59M parameters) and trained briefly (4M--66M tokens per run). We therefore present these as
+small-scale evidence and practical guidance.
+
+\section{Background}
+\label{sec:background}
+
+\paragraph{Width and depth parameterization.} Let $\md = d/d_{\text{base}}$ be the width multiplier and
+$\Lm = L/L_{\text{base}}$ the depth multiplier. $\mu$P~\citep{yang2022tp5} initializes hidden weights with variance
+$\propto 1/\md$, multiplies output logits by $1/\md$, uses $1/d_{\text{head}}$ attention scaling, and, for Adam, scales
+hidden learning rates by $1/\md$. CompleteP~\citep{dey2025completep} adds a residual multiplier and depth factors:
+\begin{equation}
+  h_{\ell+1} = h_\ell + \Lm^{-\alpha} f_\ell(h_\ell), \qquad
+  \eta_{\text{hidden}} = \eta_{\text{base}}\, \md^{-1} \Lm^{\alpha-1}, \qquad
+  \epsilon_{\text{hidden}} = \epsilon_{\text{base}}\, \md^{-1} \Lm^{-\alpha},
+  \label{eq:completep}
+\end{equation}
+with $\alpha=1$ (``CompleteP'') or $\alpha=\tfrac12$ (the $\sqrt{L}$ scaling of earlier depth-$\mu$P work).
+
+\paragraph{Muon.} For a hidden weight $W\in\mathbb{R}^{m\times n}$ with gradient $G_t$, the Muon/Kimi update is
+\begin{equation}
+  M_t = \beta M_{t-1} + G_t,\quad O_t = \mathrm{NS}_5(G_t + \beta M_t),\quad
+  W_{t+1} = W_t - \eta_t\big(0.2\sqrt{\max(m,n)}\, O_t + \lambda W_t\big),
+  \label{eq:muon}
+\end{equation}
+where $\mathrm{NS}_5$ is five quintic Newton--Schulz iterations approximating the orthogonal polar factor, $\beta=0.95$,
+and the factor $0.2\sqrt{\max(m,n)}$ gives the update an RMS of about 0.2, comparable to AdamW~\citep{liu2025muonscalable}.
+
+\paragraph{Which width rule for Muon?} Under~\eqref{eq:muon} with a full-rank $O_t$, $\|O_t\|_{\text{op}}\approx 1$, so the
+spectral condition for feature learning~\citep{yang2023spectral}, $\|\Delta W\|_{\text{op}} = \Theta(1)$ for square hidden
+matrices, suggests $\eta \propto 1/\sqrt{\md}$. \citet{zheng2026spectral} derive exactly this for Kimi-scaled Muon, and
+\citet{qiu2025matrix} report that Kimi scaling combined with the Adam $\mu$P factor $1/\md$ transfers poorly. In contrast,
+\citet{essential2025muon} combine Kimi-scaled Muon with $\mu$P successfully at up to four billion parameters. We call these the
+\emph{Muon-paper rule} ($1/\md$) and the \emph{spectral rule} ($1/\sqrt{\md}$) and compare them directly.
+
+\section{Experimental setup}
+\label{sec:setup}
+
+\paragraph{Model and data.} We use nanoGPT with pre-LayerNorm blocks, GELU MLPs ($4\times$ expansion), head dimension 64,
+tied input/output embeddings and context length 128, reimplementing CompleteP from the reference code~\citep{eleuther2025nanogptmup}.
+Data is a 46.6M-token sample of FineWeb-edu\footnote{\url{https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu}, \texttt{sample-10BT}.}
+tokenized with a byte-level BPE (vocabulary 8{,}192) trained on the first 30M characters; 45.2M tokens are used for training
+and 1.36M tokens from held-out documents for validation. Training windows are sampled at random positions; most runs see
+4.1M tokens (0.09 epochs) and the longest 45M (one epoch). Validation loss is estimated on 20 random batches
+($\approx$82k tokens) of the validation split. For the 1k-step sweeps the median gap between loss on training windows and
+on validation documents is $-0.007$, so memorization does not affect them; the gap grows for longer runs (\cref{sec:length}).
+
+\paragraph{Optimizer.} Hidden matrices (attention Q/K/V, attention output, both MLP matrices) use Muon~\eqref{eq:muon}, with
+Q, K and V orthogonalized as separate blocks; embeddings, LayerNorm gains and biases use AdamW with $\beta=(0.9,0.95)$.
+\Cref{tab:groups} lists every group's multipliers. Weight decay is decoupled with $\lambda_{\text{base}}=0.1$, scaled so that
+$\eta\lambda$ is constant in width. The schedule is 10\% linear warmup then cosine decay to $0.1\times$ the peak; batch
+size is 32 sequences (4{,}096 tokens); gradients are clipped at norm 1.0.
+
+\begin{table}[t]
+\centering
+\caption{Optimizer groups and their multipliers relative to the base model. $w(\md)$ is $1/\md$ (Muon-paper rule) or
+$1/\sqrt{\md}$ (spectral rule). AdamW rows follow the CompleteP reference implementation exactly.}
+\label{tab:groups}
+\small
+\begin{tabular}{lllll}
+\toprule
+Group & Optimizer & LR multiplier & Weight decay & Adam $\epsilon$ \\
+\midrule
+Embeddings (tied with unembedding) & AdamW & 1 & $\lambda$ & $\epsilon/\md$ \\
+Hidden weights (attention, MLP) & Muon & $w(\md)\,\Lm^{\alpha-1}$ & $\lambda / w(\md)$ & -- \\
+Hidden LayerNorm gains, biases & AdamW & $\Lm^{\alpha-1}$ & 0 & $\epsilon\,\md^{-1}\Lm^{-\alpha}$ \\
+Final LayerNorm & AdamW & 1 & 0 & $\epsilon/\md$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Sweeps and base shapes.} The base shape is width 128 and depth 2. Width sweeps use depth 4 and widths
+128--1024; depth sweeps use width 128 and depths 2--32. Each configuration is trained at 8 base learning rates
+$2^{-10},\dots,2^{-3}$ for 1{,}000 steps unless stated. Key comparisons use 2--3 seeds that share data order, so
+differences can be paired.
+
+\paragraph{Metrics.} The optimal learning rate at each size is the minimum of a quadratic fit in $\log_2\eta$ through the
+best grid point and its two neighbours. \emph{Drift} is the slope of the optimal $\log_2\eta$ against $\log_2$(size), in
+octaves per doubling; 0 means the optimum stays put. \emph{Regret} is the validation-loss increase at a given size from
+using the smallest model's optimal learning rate instead of that size's own, read off a local quadratic fit; we report
+the mean over all sizes (including the base size, where it is a small fit artifact of up to 0.008) and the worst case.
+Optima on the edge of the grid are flagged and excluded from fits. We treat $|\text{drift}| < 0.25$ and mean regret
+$< 0.01$ nats as successful transfer; these thresholds are conventions, not significance tests.
+
+\paragraph{Compute.} All runs used Kaggle's free tier (two NVIDIA T4 GPUs, fp32): 1{,}242 runs, 9.9B training tokens,
+69.1 GPU-hours. A job runner caches every finished run, so experiments resume across 12-hour sessions.
+
+\section{Results}
+
+\subsection{Activations stay size-independent under CompleteP}
+\label{sec:coord}
+
+\Cref{fig:coord} shows the standard coordinate check: the mean absolute residual-stream activation after 9 updates
+at a fixed learning rate. Without $\mu$P it grows with width (exponent $+0.92$ per doubling); under CompleteP with
+Muon it stays nearly flat ($-0.17$ for the Muon-paper rule, a mild shrink, and $0.00$ for the spectral rule). This early
+check slightly favours the spectral rule; the 1k-step sweeps below favour the Muon-paper rule, a first hint that the
+right width rule depends on training length (\cref{sec:length}). With $\mu$P but no residual scaling
+it grows with depth ($+0.96$); with $\alpha=\tfrac12$ or $\alpha=1$ it stays flat ($-0.04$, $-0.05$). Under $\alpha=\tfrac12$
+the individual branch outputs shrink with depth ($-0.33$ and $-0.44$ for attention and MLP), an early sign of the
+laziness discussed in \cref{sec:depth}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig1_coord_check.pdf}
+\caption{Coordinate check: mean $|h|$ of the residual stream after 9 updates at learning rate $2^{-6}$.
+(a) Width at depth 2 (widths up to 2048; these short runs are not counted in the 1{,}242). (b) Depth at width 128.}
+\label{fig:coord}
+\end{figure}
+
+\subsection{Width: the AdamW \texorpdfstring{$\mu$}{mu}P table transfers with Kimi-scaled Muon}
+\label{sec:width}
+
+\Cref{fig:width} and \cref{tab:transfer} summarize the width sweeps. Under CompleteP with the Muon-paper rule, the
+loss-versus-learning-rate curves share a minimum from width 128 to 1024 (drift $+0.03$; worst regret $0.008$). Without
+$\mu$P the optimum falls by about 0.6 octaves per width doubling ($-6.27$, $-7.33$, $-7.43$ at widths 128, 256, 512) and
+reusing the small model's learning rate costs up to 0.17 nats. Tuned separately at each width, the no-$\mu$P model reaches
+losses as good as CompleteP's (4.687 vs 4.703 at width 512): what fails is transfer, not trainability. The re-tuned AdamW control (warmup 25\%, $\beta_2=0.99$; \cref{app:adamw}) transfers almost perfectly (drift
+$+0.06$, regret $0.0002$), which confirms that the pipeline reproduces known $\mu$P behaviour.
+
+The spectral rule drifts by $-0.35$: its optimum falls from $-5.34$ to $-6.32$ in $\log_2\eta$ between widths 128 and 1024.
+With two seeds per rule, the per-seed drifts are $+0.03$ and $+0.05$ for the Muon-paper rule versus $-0.39$ and $-0.32$
+for the spectral rule; the gap in $|\text{drift}|$ is $0.32$, against a seed-to-seed spread of $0.034$ (two seeds per rule,
+so this spread is itself rough). The practical cost of the spectral rule is modest at these widths: mean regret 0.011,
+worst 0.024. If both rules are read as measurements of the same underlying exponent $x$ in
+$\eta_{\text{hidden}}\propto \md^{x}$, the data imply $x\approx -0.91$ at 1{,}000 steps. \Cref{sec:length} shows that this
+exponent depends on training length.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig2_width_transfer.pdf}
+\caption{Width transfer at depth 4, 1{,}000 steps. (a, b) Validation loss versus base learning rate per width; stars mark the
+fitted optimum. (c) Optimal learning rate versus width for each parameterization (seed-averaged for the two Muon rules).}
+\label{fig:width}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Transfer metrics at 1{,}000 steps. Width sweeps at depth 4 (widths 128--1024 and 2 seeds for the two Muon rules;
+widths 128--512 and 1 seed otherwise); depth sweeps at width 128 scored from a 4-layer base (depths 4--32; 2 seeds for the
+Muon variants, 1 for AdamW). Drift in octaves per doubling; mean regret includes the base size.}
+\label{tab:transfer}
+\small
+\begin{tabular}{llrrr}
+\toprule
+Axis & Variant & Drift & Mean regret & Worst regret \\
+\midrule
+Width & CompleteP + Muon, Muon-paper rule ($1/\md$) & $+0.03$ & 0.006 & 0.008 \\
+      & CompleteP + Muon, spectral rule ($1/\sqrt{\md}$) & $-0.35$ & 0.011 & 0.024 \\
+      & Standard parameterization + Muon & $-0.58$ & 0.073 & 0.170 \\
+      & CompleteP + AdamW (control) & $+0.06$ & 0.000 & 0.000 \\
+\midrule
+Depth & CompleteP $\alpha=1$ + Muon & $+0.04$ & 0.004 & 0.006 \\
+      & $\mu$P only ($\alpha=0$) + Muon & $+0.04$ & 0.006 & 0.008 \\
+      & CompleteP $\alpha=\tfrac12$ + Muon & $+0.25$ & 0.008 & 0.020 \\
+      & CompleteP $\alpha=1$ + AdamW (control) & $+0.17$ & 0.016 & 0.050 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Depth: \texorpdfstring{$\alpha=1$}{alpha=1} transfers from a 4-layer base, and \texorpdfstring{$\alpha=\tfrac12$}{alpha=1/2} goes lazy}
+\label{sec:depth}
+
+\Cref{fig:depth}a shows the optimal learning rate against depth for two seeds. With CompleteP $\alpha=1$ and no depth factor
+on Muon's learning rate, the optimum is flat from 4 to 32 layers (per-seed drift $+0.01$ and $+0.08$; mean regret 0.004).
+With $\alpha=\tfrac12$, whose hidden learning rate is scaled by $\Lm^{-1/2}$, the optimum rises steadily
+($+0.23$ and $+0.28$ per doubling), though its regret stays small at these depths (mean 0.008, worst 0.020). $\mu$P without
+residual scaling ($\alpha=0$) also transfers the learning rate ($+0.03$, $+0.06$); like $\alpha=1$, it applies no depth
+factor to the hidden learning rate. This is consistent with the hidden-learning-rate depth factor deciding transfer for
+Muon, but $\alpha=\tfrac12$ also differs in its residual scaling, and we did not run an ablation that changes only the
+learning-rate factor.
+
+All variants share a shift of about half an octave between depth 2 and depth 3--4 (\cref{fig:depth}a, shaded): a 2-layer
+model's optimum ($-5.8$) sits below the deeper models' ($-5.2$ to $-5.4$). The AdamW control shows the same shift. Scored
+from a 2-layer base, $\alpha=1$ passes only narrowly (mean regret 0.009, worst 0.014; excluding the base size the mean is
+0.011); scored from a 4-layer base it passes clearly (mean 0.004, worst 0.006). We therefore recommend tuning on a proxy with at least 4 layers, as \citet{mlodozeniec2025completed} and
+\citet{zheng2026spectral} do.
+
+\Cref{fig:depth}b measures laziness directly: the relative change of each block's function during training,
+$\|f_\ell(\theta_T)-f_\ell(\theta_0)\|/\|f_\ell(\theta_0)\|$, evaluated on the trained network's inputs to that block.
+Under $\alpha=\tfrac12$ it falls as $L^{-0.97}$; under $\alpha=1$ as $L^{-0.24}$. This is the qualitative separation
+CompleteP predicts~\citep{dey2025completep}, now observed with Muon (one seed). Consistent with this, $\alpha=1$ gave the
+lowest loss at every depth $\ge 4$ for both seeds, although the margins over $\alpha=0$ are small (at depth 32: 4.866 vs
+4.879 for seed 0, 4.877 vs 4.881 for seed 1). The AdamW control, by contrast, did not transfer well across depth in our
+setting (worst regret 0.050 from a 4-layer base), and its best loss did not improve with depth (5.26 at 4 layers, 5.28 at 32);
+we attribute this to the short schedule but have not tested it.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig3_depth.pdf}
+\caption{Depth at width 128. (a) Optimal learning rate versus depth for two seeds (faint: seed 1); the shaded region marks
+the shallow regime. (b) Relative change of each block's function during training, averaged over blocks.}
+\label{fig:depth}
+\end{figure}
+
+\subsection{Zero-shot transfer to a larger model}
+\label{sec:target}
+
+We trained a 512-wide, 16-layer model ($4\times$ wider and $8\times$ deeper than the base) for 2{,}000 steps at the learning
+rate tuned on the base shape, with no further tuning (\cref{fig:target}a). The transferred learning rate gave validation
+loss 4.238, better than half of it (4.261) or double it (4.318). At their own transferred learning rates, the same model
+trained with CompleteP + Muon reached 4.24, with standard parameterization + Muon 4.52, and with CompleteP + AdamW 4.69. The
+train/validation gaps were small (+0.02 to +0.05). The AdamW gap is large, and we caution against reading it as Muon's
+advantage at scale: these are short runs, and AdamW was tuned only over learning rate, warmup and $\beta_2$.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig5_target_normuon.pdf}
+\caption{(a) The 512w$\times$16L target trained at the learning rate transferred from 128w$\times$2L (star) and at
+neighbouring learning rates. (b) NorMuon's best validation loss minus Muon's, each tuned over 5 learning rates, at width
+256 and 1{,}000 steps (2 paired seeds; $\pm 2$ SE).}
+\label{fig:target}
+\end{figure}
+
+\subsection{Training length shifts both the optimal learning rate and the width scaling}
+\label{sec:length}
+
+\Cref{fig:length} repeats the width sweeps at 4{,}000, 8{,}000 and 11{,}000 steps (the last is about one epoch). Three
+effects appear.
+
+First, the optimal learning rate falls with training length: at width 128 it moves from $-5.35$ (1k steps) to $-7.29$ (4k)
+$-7.93$ (8k) and $-8.37$ (11k), about 0.86 octaves per doubling of steps (\cref{fig:length}b). For CompleteP + Muon, a learning rate
+tuned on short runs is therefore too high for long ones.
+
+Second, the width drift of both rules rises with training length (\cref{fig:length}a). From 1k to 4k steps the Muon-paper
+rule moves from $+0.01$ to $+0.12$ ($+0.11 \pm 0.04$) and the spectral rule from $-0.32$ to $-0.11$ ($+0.21 \pm 0.06$).
+Fitting $\text{drift} = s \log_2(\text{steps}) + c_{\text{rule}}$ with a separate offset per rule gives
+$s = +0.080 \pm 0.021$ per doubling of steps over 1k--4k (10 fits), and $s = +0.057 \pm 0.019$ including the
+8k point (12 fits). These standard errors are optimistic: each drift comes from three widths, the width-128 runs are
+shared between the two rules (they are the same model at $\md=1$), and the learning-rate grids differ between training
+lengths. Still, from 1k to 4k steps both rules shift in the same direction in every seed: as training lengthens, the optimal hidden learning
+rate shrinks less steeply with width, i.e.\ moves toward the spectral rule.
+
+To test whether this drift shift continues, we added widths 128 and 256 at 8k steps (3 seeds) and 11k steps (2 seeds).
+With only two widths the drift is noisy (seed-to-seed standard deviation about 0.1) and shows no trend: the within-rule
+slope is $+0.04 \pm 0.03$ per doubling of steps over 1k--4k and $+0.01 \pm 0.07$ over 4k--11k. This pair of widths turned
+out to be a weak test. At 1k steps the spectral rule's drift between widths 128 and 256 is only $-0.09$, against $-0.32$
+across 128--512, so most of its drift appears above width 256. The drift data alone therefore cannot tell whether the
+shift continues or levels off.
+
+Third, the gap between the two rules' best losses closes with training length (\cref{fig:length}c). For
+each rule, width and seed we take the best validation loss over the learning-rate grid. At 1k steps the spectral rule is
+worse by $0.037$ nats at width 512 (both seeds); at 4k steps the two rules are tied ($-0.002$ at width 512; seeds range from $+0.002$ to $-0.007$); at 8k
+steps the spectral rule is ahead by $0.009$ at width 512 (one seed) and $0.004$ at width 256, and at 11k steps by $0.007$ at
+width 256. All six seed pairs at 8k--11k (five at width 256, one at 512) favour the spectral rule, by $0.00005$ to $0.0097$ nats.
+Most of these differences are within seed noise (tuned losses vary by about $0.003$--$0.005$ between seeds), and five of
+the six share the width-128 baseline, so the reversal is suggestive rather than established. The clear effect is at short
+horizons, where the $1/\md$ balance between Muon's and AdamW's learning rates is better; with longer training the
+$1/\sqrt{\md}$ balance catches up and may pass it.
+
+Longer runs also show a gap between loss on training windows and on validation documents that grows with width: at the
+best learning rate (medians over seeds and rules), $+0.01$, $+0.03$ and $+0.05$ at widths 128, 256 and 512 after 4k steps, and $+0.01$, $+0.04$ and $+0.09$ after
+8k. From 8k to 11k steps it does not grow further at widths 128 and 256 ($+0.00$ and $+0.04$). Mild memorization could bias
+the larger models' optima and therefore the drift; we cannot rule this out. It should matter less for the tuned-loss
+comparison, which pairs the two rules on the same data, widths and seeds.
+
+\citet{qiu2025matrix} and \citet{zheng2026spectral} train for 100M and 300M tokens, about 24$\times$ and 73$\times$ our
+1k-step runs. If our 1k--4k drift slope continued unchanged, 4.6 more doublings from $x\approx-0.91$ at 1k steps would
+give $x\approx-0.65$ to $-0.54$, close to their $-0.5$. Our 11k-step runs, about 11$\times$ our shortest, already favour
+the spectral rule slightly, which is consistent with training length explaining part of the disagreement; we cannot
+show that it explains all of it.
+
+The other main difference is weight decay: we keep $\eta\lambda$ constant across width, whereas \citet{qiu2025matrix} use
+learning-rate-independent decay scaled by $1/\md$, and \citet{kosson2025wd} argue that weight decay, not $\mu$P alone,
+governs update dynamics late in training. We reran both rules at widths 128--512 (1k steps, 2 seeds) with independent decay
+$\lambda_{\text{hidden}} = \lambda_0/\md$, with $\lambda_0$ matched to our default at the base learning rate
+(\cref{tab:wd}). Independent decay does not make the spectral rule transfer; its drift becomes somewhat more negative,
+$-0.45$ against $-0.32$ (per seed $-0.38$ and $-0.52$ against $-0.28$ and $-0.37$), while the Muon-paper rule still transfers ($-0.04$). It also costs $0.010$--$0.024$ nats at
+width 512. At 1k steps, then, weight-decay coupling does not explain the disagreement. We did not test it at long horizons,
+where \citet{kosson2025wd} expect decay to matter most.
+
+\begin{table}[t]
+\centering
+\caption{Weight-decay coupling at 1{,}000 steps (widths 128--512, depth 4, 2 seeds). Drift of the optimal base learning
+rate in octaves per width doubling (per-seed values in parentheses) and best validation loss at width 512.}
+\label{tab:wd}
+\small
+\begin{tabular}{llcc}
+\toprule
+Width rule & Weight decay & Drift & Loss at width 512 \\
+\midrule
+Muon-paper ($1/\md$) & coupled ($\eta\lambda$ constant) & $+0.01$ ($-0.03$, $+0.05$) & 4.703 \\
+Muon-paper ($1/\md$) & independent ($\propto 1/\md$) & $-0.04$ ($-0.06$, $-0.03$) & 4.727 \\
+Spectral ($1/\sqrt{\md}$) & coupled ($\eta\lambda$ constant) & $-0.32$ ($-0.28$, $-0.37$) & 4.740 \\
+Spectral ($1/\sqrt{\md}$) & independent ($\propto 1/\md$) & $-0.45$ ($-0.38$, $-0.52$) & 4.750 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For practitioners: the Muon-paper rule's per-seed drift stayed within about $\pm0.2$ at every training length we tested, so
+it transfers in all our settings and is clearly the better rule for short runs. For long runs the choice matters little
+at our widths, and the spectral rule may become preferable; a team whose production runs are much longer than its proxies
+should compare the two rules on its own proxy at its own training length.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig4_training_length.pdf}
+\caption{Training length. (a) Width drift of the optimal learning rate (widths 128--512 at 1k and 4k steps; 128 and 512 at
+8k) for each rule; small markers are individual seeds, error bars $\pm 2$ SE, grey band the $\pm 0.25$ transfer threshold.
+(b) Optimal learning rate at width 128 versus training steps. (c) Best validation loss reached by the spectral rule minus
+the Muon-paper rule, each tuned over the learning-rate grid, paired by seed (small markers: seeds; 512 at 8k: one seed).
+Below zero the spectral rule trains the better model.}
+\label{fig:length}
+\end{figure}
+
+\subsection{Muon variants: NorMuon helps deeper models}
+\label{sec:variants}
+
+We tested two recent Muon variants that keep Muon's update scale: Polar Express~\citep{amsel2025polar}, which replaces the
+Newton--Schulz coefficients with per-iteration optimal ones, and NorMuon~\citep{li2025normuon}, which normalizes each output
+neuron's row of the orthogonalized update by its running RMS before rescaling to RMS 0.2. Both preserved CompleteP transfer
+(width drift $+0.07$ for NorMuon, $0.00$ for Polar Express; depth drift $+0.01$ and $+0.04$).
+
+When each optimizer is tuned separately (\cref{fig:target}b; 2 paired seeds, so each standard error has one degree of
+freedom), NorMuon beats Muon at depth 8 ($-0.010 \pm 0.002$ SE) and 16 ($-0.015 \pm 0.003$), is inconclusive at depth 32
+($-0.007 \pm 0.007$; per seed $-0.014$ and $+0.000$), and is slightly worse at depth 4 ($+0.004 \pm 0.001$). A linear trend
+in $\log_2$ depth is not significant. At 256w$\times$8L and 4k steps NorMuon was again better at every learning rate tested
+(3 seeds), but all optima sat on the top edge of that grid, so we cannot measure whether the tuned advantage changes with
+training length. At transferred (not individually tuned) learning rates, NorMuon tied Muon at 512w$\times$4L
+($+0.001 \pm 0.003$) and at 128w$\times$16L ($-0.006 \pm 0.003$, 3 seeds). Polar Express was worse in the 3-seed comparisons
+($+0.019 \pm 0.004$ at 512w$\times$4L, $+0.008 \pm 0.001$ at 128w$\times$16L) and added nothing when combined with NorMuon.
+The NorMuon effect is small and rests on few seeds; we do not have a mechanism for why it appears at depth 8--16 but not 4.
+
+\subsection{A transfer law for width and training length}
+\label{sec:law}
+
+To make these findings usable, we fit one equation per width rule to the seed-level optima of the width sweeps at depth 4
+(widths 128--512 at 1k--8k steps, 1024 at 1k, and 128--256 at 11k; 28 optima per rule):
+\begin{equation}
+\log_2\eta^*(m,T) = a + b\,t + q\,t^2 + (d + s\,t)\log_2 m, \qquad t=\log_2(T/1000),\quad m = \text{width}/128 .
+\label{eq:law}
+\end{equation}
+Here $b$ and $q$ describe how the optimum moves with training length, $d$ is the width drift at 1k steps and $s$ is the
+change in that drift per doubling of steps (\cref{tab:law}, \cref{fig:law}). For the Muon-paper rule, $s=+0.015$ (90\%
+bootstrap interval $-0.049$ to $0.052$): its width drift does not detectably change with training length, so it transfers
+at every length we tested (only widths 128--256 at 11k). For the spectral rule, $s=+0.096$ (interval $0.004$ to $0.155$): its drift starts at $-0.35$ and
+rises, reaching zero near 12k steps; the interval only just excludes zero. For both rules the optimum falls about one
+octave per doubling of steps at first and more slowly later ($q>0$). Predicting each held-out seed's optima from the other
+seeds' fit gives an error of 0.084 octaves (Muon-paper rule) and 0.120 octaves (spectral). The intervals come from 2{,}000
+bootstrap resamples of (width, steps) cells. A form in tokens per parameter instead of steps fits equally well, so this data
+cannot tell the two apart.
+
+\begin{table}[t]
+\centering
+\caption{Coefficients of \cref{eq:law} on FineWeb-edu, with 90\% bootstrap intervals over (width, steps) cells.}
+\label{tab:law}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccc}
+\toprule
+Coefficient & \multicolumn{2}{c}{Muon-paper rule ($1/\md$)} & \multicolumn{2}{c}{Spectral rule ($1/\sqrt{\md}$)} \\
+ & estimate & 90\% interval & estimate & 90\% interval \\
+\midrule
+$b$ (length) & $-1.02$ & $-1.12$ to $-0.77$ & $-1.13$ & $-1.36$ to $-0.89$ \\
+$q$ (curvature) & $+0.049$ & $-0.001$ to $0.079$ & $+0.071$ & $0.016$ to $0.118$ \\
+$d$ (width drift at 1k) & $+0.05$ & $0.00$ to $0.20$ & $-0.35$ & $-0.47$ to $-0.11$ \\
+$s$ (drift change per doubling) & $+0.015$ & $-0.049$ to $0.052$ & $+0.096$ & $0.004$ to $0.155$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig6_law.pdf}
+\caption{The transfer law on FineWeb-edu. (a, b) Seed-level optimal base learning rates (points) and \cref{eq:law} (lines)
+for each width rule. (c) Predicted width drift against training length; bands use the 90\% bootstrap interval of $s$.
+Beyond 11k steps (shaded) the curves are extrapolations.}
+\label{fig:law}
+\end{figure}
+
+One mechanism would explain the law and the tuned-loss reversal of \cref{sec:length} together: both rules scale the AdamW
+groups the same way and differ only in Muon's hidden learning rate, so if the hidden matrices tolerate relatively larger
+learning rates at width as training lengthens, the spectral rule's drift would relax while the Muon-paper rule's optimum
+stays put but its hidden matrices become under-driven. The transaction experiment below weakly argues against this account
+(\cref{sec:tabformer}).
+
+\section{Out-of-domain test: credit-card transactions}
+\label{sec:tabformer}
+
+Before running anything on a second domain, we registered eight predictions derived from \cref{eq:law} (repository file
+\texttt{paper/predictions\_tabformer.json}; the commit date records the registration). We then trained the same model
+family on IBM's TabFormer synthetic credit-card transactions~\citep{altman2019synthesizing,padhi2021tabformer}: 24.4M
+transactions from 2{,}000 users. Each transaction becomes eight field tokens (amount, hour, time since the previous
+transaction, chip use, merchant category, merchant, state and errors), so a 128-token window holds 16 consecutive
+transactions of one user; the fraud label is never an input. The 200 users with id divisible by 10 are held out. With
+22.0M training transactions (176M tokens), even the longest run (16k steps) sees 37\% of the data. The 290 runs cover
+widths 128--1024, depths 4--16 and 1k--16k steps. Every learning-rate grid after one calibration sweep was centred on
+the law's prediction and extended automatically when the optimum fell on an edge.
+
+\paragraph{As registered, 3 of 8 predictions were confirmed} (\cref{tab:preds}): the spectral rule's drift rises with
+training length (P4), the optimum falls with length and the fall slows (P5), and depth transfers (P7). The other five
+were refuted. Anchored on the calibration optimum, the FineWeb law missed the other optima by 1.32 octaves (P8).
+
+\begin{table}[t]
+\centering
+\caption{Registered predictions for TabFormer, scored on loss on held-out users as registered. $\pm$ is one standard
+error from the fit. P4 passes its registered threshold, but $s$ is not significantly above zero.}
+\label{tab:preds}
+\small
+\begin{tabular}{p{0.6cm}p{7.6cm}p{4.6cm}l}
+\toprule
+& Prediction & Measured & Verdict \\
+\midrule
+P1 & 1/$\md$ rule: $|$width drift$|<0.25$ at every length & $-0.03$, $+0.58$, $+0.32$, $+2.69$ (1k--16k) & refuted \\
+P2 & 1/$\md$ rule: $s$ within $\pm0.06$ & $s=+0.29\pm0.13$ & refuted \\
+P3 & spectral drift at 1k $<-0.15$ & $-0.14$ & refuted \\
+P4 & spectral $s>+0.03$ & $s=+0.16\pm0.15$ & confirmed \\
+P5 & $b\in[-1.3,-0.7]$ and $q>0$ & $b=-0.96$, $q=+0.11$ & confirmed \\
+P6 & spectral$-$1/$\md$ tuned loss at width 512: $>0.01$ at 1k, smaller at 8k & $+0.004$ at 1k, $+0.002$ at 8k & refuted \\
+P7 & $|$depth drift$|<0.25$ (4--16 layers) & $-0.11$ & confirmed \\
+P8 & anchored FineWeb law, RMSE $<0.30$ octaves & 1.32 & refuted \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{The registered metric could not resolve the optima.} On held-out users the loss barely depends on the learning
+rate: one octave from the best grid point raises it by 0.009 nats (median), while two seeds at the same learning rate
+differ by 0.005 (median; 0.013 at the 90th percentile). Each optimum is therefore located only to within about an
+octave, and drifts swing between seeds (for the Muon-paper rule at 4k steps, $+0.08$ and $+0.57$). The cause is that the
+models learn the training users: at the learning rate that is best on held-out users, loss on training users' windows
+falls from 1.31 to 1.12--1.28 while held-out-user loss stays at 1.31--1.35, and the gap broadly grows with width and
+length, from 0.04 (128 wide, 1k steps) to about 0.20 (\cref{fig:tabformer}c). TabFormer has only 2{,}000 synthetic users, about 12k transactions each, so what
+separates good from bad training here is mostly how much of each training user's habits a model absorbs. The registration
+did not include a check that the metric could locate an optimum; it should have.
+
+\paragraph{Exploratory: loss on training users' windows.} Loss on random windows of the training users, most of which no
+run trained on, measures in-distribution generalization: the realistic case for a foundation model that scores the
+customers it was pretrained on. This analysis was not registered, and its resolution is still modest (one octave: 0.008
+nats; seed noise: 0.005). On it, the width and depth findings resemble the text results, and the training-length findings do not
+(\cref{tab:tabformer}, \cref{fig:tabformer}b). The Muon-paper rule transfers across width at 1k--4k steps: per-seed drift
+$-0.02$ and $-0.17$ at 1k steps, and $-0.09$ and $+0.05$ at 4k. At 8k--16k this metric cannot test it: at 8k the optima
+fall on grid edges (the grids were extended only for edges on the registered metric), and at 16k only two widths and one
+seed remain (drift $-0.35$). The spectral rule under-scales by almost exactly the FineWeb amount
+($-0.38$ and $-0.36$ per seed at 1k; FineWeb $-0.39$ and $-0.32$). Depth transfers with $\alpha=1$ (drift $-0.03$ over 4--16 layers, seed-averaged; the 8-layer optimum sits 0.6 octaves
+lower than the other two, so the pattern is not monotone). But
+the optimum falls faster with training length ($b=-1.38\pm0.15$ against $-1.02$), and the spectral rule's drift does not
+catch up ($s=+0.03\pm0.05$ against $+0.10$). Anchored on one TabFormer optimum, the FineWeb law predicts the other
+optima with an error of 0.40 octaves (Muon-paper rule) and 0.37 (spectral), against an in-sample residual of 0.23 for a
+five-coefficient fit to the TabFormer data itself, a comparison that favours the in-sample fit. The tuned loss shows a
+sign change of about the size of seed noise (spectral minus Muon-paper at width 512: $+0.003$ and $+0.009$ at 1k steps,
+$-0.003$ and $-0.006$ at 4k, $-0.004$ at 8k; FineWeb's 1k gap was $0.037$) even though the spectral drift stays put, which
+weakly argues against the mechanism proposed in \cref{sec:law}.
+
+\begin{table}[t]
+\centering
+\caption{Exploratory comparison: TabFormer measured on training users' windows (not registered) against FineWeb-edu.
+Per-seed drifts use cells with at least three widths whose optima are not on a grid edge.}
+\label{tab:tabformer}
+\small
+\begin{tabular}{p{4.3cm}p{6.4cm}p{3.6cm}}
+\toprule
+& TabFormer (training users) & FineWeb-edu \\
+\midrule
+1/$\md$ width drift, per seed & 1k: $-0.02$, $-0.17$; 4k: $-0.09$, $+0.05$; 8k: untestable & 1k: $+0.03$, $+0.05$ \\
+1/$\sqrt{\md}$ width drift, per seed & 1k: $-0.38$, $-0.36$; 4k: $-0.31$ & 1k: $-0.39$, $-0.32$ \\
+$s$, 1/$\md$ / 1/$\sqrt{\md}$ ($\pm$ one SE) & $-0.01\pm0.05$ / $+0.03\pm0.05$ & $+0.015$ / $+0.096$ \\
+$b$, $q$ (1/$\md$) & $-1.38$, $+0.13$ & $-1.02$, $+0.05$ \\
+depth drift, $\alpha=1$ & $-0.03$ (4--16 layers) & $+0.04$ (4--32 layers) \\
+law residual; anchored FineWeb law error & 0.23; 0.40 octaves & 0.08 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig7_tabformer.pdf}
+\caption{TabFormer. (a) Loss against learning rate at 256w, 4k steps (mean of two seeds): flat on held-out users, a clear
+optimum on training users' windows. (b) Per-seed width drift on both metrics; the shaded band is $\pm0.25$. (c) Held-out-user
+minus training-user loss at the learning rate that is best on held-out users (Muon-paper rule).}
+\label{fig:tabformer}
+\end{figure}
+
+\paragraph{Fraud probe.} A logistic-regression probe on the last transaction's mean hidden state, trained and tested on
+disjoint held-out users (12.6\% fraud after subsampling negatives), reached average precision 0.881 with an untrained
+512w$\times$8L model, 0.865--0.869 after 2k steps at the transferred learning rate and at half and twice it, and 0.884
+after 8k steps (one run each). Untrained features match trained ones, so TabFormer's fraud labels are predictable from
+untrained features of the input window, and this probe cannot rank pretraining quality.
+
+\paragraph{What carries over.} On the exploratory metric, the width and depth parts of the recipe (1/$\md$ for Muon's
+hidden learning rate, $\alpha=1$ with no depth factor, a proxy of at least four layers) behaved as on text, for width at
+1k--4k steps, on synthetic data with two seeds. The training-length coefficients did not: they must be measured on one's
+own data, for example by anchoring \cref{eq:law} on two proxy sweeps at different lengths.
+
+\section{Related work}
+\label{sec:related}
+
+\paragraph{Hyperparameter transfer.} $\mu$P~\citep{yang2022tp5} established zero-shot transfer across width;
+\citet{yang2023tp6} and \citet{bordelon2023depthwise} extended it to depth with $L^{-1/2}$ branch scaling, and CompleteP
+~\citep{dey2025completep} argued for $L^{-1}$. \citet{mlodozeniec2025completed} add rules for batch size and training
+duration (for AdamW) and per-module multipliers, and tune on a 4-layer proxy. \citet{kosson2025wd} argue that weight decay
+matters more than $\mu$P for transfer in practice.
+
+\paragraph{Spectral optimizers and transfer.} \citet{essential2025muon} validate Muon with the Adam $\mu$P table across
+width. \citet{qiu2025matrix} study width and depth scaling for Shampoo, SOAP and Muon and prescribe
+$\eta\propto\sqrt{d_{\text{out}}/d_{\text{in}}}$ with independent weight decay; \citet{zheng2026spectral} derive spectral
+conditions for joint width-depth scaling and give $1/\sqrt{\md}$ for Kimi-scaled Muon. \citet{pot2026scion} analyse
+constrained spectral optimizers (Scion) under CompleteP-style residual scaling and observe learning-rate transfer across
+depth for appropriately chosen residual scaling. Our depth results for $\alpha=1$ are consistent with these works; our width
+result agrees with \citet{essential2025muon} at short training lengths and moves toward \citet{qiu2025matrix,zheng2026spectral}
+as training lengthens.
+
+\paragraph{Muon variants.} NorMuon~\citep{li2025normuon} and Polar Express~\citep{amsel2025polar} report gains over Muon at
+100M+ parameters and 1B+ tokens. We find a smaller, depth-dependent gain for NorMuon and none for Polar Express at our scale.
+
+\section{Limitations}
+\label{sec:limits}
+
+\begin{itemize}
+  \item \textbf{Scale.} Models have at most 59M parameters and runs at most 45M tokens on text (one epoch) and 66M on
+        transactions, on two T4 GPUs. Published CompleteP
+        and Muon results are one to two orders of magnitude larger, and finite-size effects (such as the 2-layer shift) may
+        change with scale.
+  \item \textbf{Seeds.} Most sweeps use one seed; the rule comparison, depth transfer, training-length analysis and NorMuon
+        comparisons use 2--3. On TabFormer, 512 wide at 8k steps, 256 wide at 16k and the fraud probes have one seed. Drift differences below about 0.15 octaves per doubling are within noise.
+  \item \textbf{Architecture and data.} One architecture (pre-LayerNorm GPT, tied embeddings, GELU, context 128); the main
+        results use one dataset, with one synthetic second domain (\cref{sec:tabformer}).
+        Untied output layers, RMSNorm, SwiGLU or QK-norm need their own rules.
+  \item \textbf{Exponent reading.} Converting a rule's drift into an implied exponent assumes the hidden-matrix learning rate
+        dominates; the two rules imply somewhat different exponents ($-0.88$ vs $-0.61$ at 4k steps), so we rely on
+        within-rule comparisons.
+  \item \textbf{AdamW baseline.} AdamW was tuned over learning rate, warmup and $\beta_2$ only, and its depth transfer was poor in
+        our setting; the Muon--AdamW loss gap should not be read as a general efficiency claim.
+  \item \textbf{Long runs.} Runs of 4k--11k steps show train/validation gaps of up to $+0.09$ that grow with width, a possible
+        confound for the training-length analysis. Our 11k-step evidence covers widths 128--256 only, and the weight-decay
+        ablation ran at 1k steps only.
+  \item \textbf{Statistics.} Transfer thresholds are conventions; standard errors with 2--3 seeds and shared base-width runs
+        are rough, so we report per-seed values throughout.
+  \item \textbf{The law.} Five coefficients fitted on 28 optima per rule from one domain; its training-length part did not
+        transfer to transactions, and beyond 11k steps or width 1024 it is untested on text.
+  \item \textbf{Out-of-domain test.} TabFormer is synthetic, with 2{,}000 users; the registered metric could not resolve the
+        optima, and the replication on training users' windows is exploratory, with modest resolution. A real transaction
+        dataset with a time-based split is the right next test.
+\end{itemize}
+
+\section{Conclusion}
+
+For a Muon/AdamW hybrid at small scale, CompleteP's transfer survives the optimizer swap if three choices are made: keep
+the AdamW $\mu$P width table for Muon's hidden learning rate (with Kimi update scaling), use $\alpha=1$ with no depth factor
+on that learning rate, and tune on a proxy with at least four layers. On synthetic credit-card transactions these
+choices behaved the same way on an exploratory metric (two seeds; width tested at 1k--4k steps), though not on the
+registered one, which could not resolve the optima. Learning rates must be re-tuned when training length
+changes. The Muon-paper width rule's advantage over the spectral rule is large at short horizons and gone by 4k steps,
+with the spectral rule slightly ahead by 8k--11k; this may explain part of why recent work, using longer runs, prescribes
+the spectral rule, while weight-decay coupling does not at 1k steps. How the optimum moves with training length, by contrast,
+differed between text and transactions, so it should be measured on one's own data. Testing these findings at larger
+scale, on real transaction data with a time-based split, and with other architectures, is the natural next step.
+
+\paragraph{Acknowledgements.} Experiments ran on Kaggle's free GPU tier. The transaction data is IBM's TabFormer
+dataset~\citep{altman2019synthesizing,padhi2021tabformer}. Code, experiment design and drafting were assisted by Claude
+(Anthropic); all results were produced by the released code and checked against the raw data.
+
+\paragraph{Code and reproducibility.} Repository:\\ \url{https://github.com/starlton/muon-completep-transfer}. It holds the
+\texttt{cpmuon} library (\texttt{pip install cpmuon}) with its tests, both notebooks, every run's cached result, the
+registered predictions, and the scripts that regenerate each figure and number in this report
+(\texttt{paper/make\_figures.py}, \texttt{paper/fit\_law.py}, \texttt{paper/analyze\_v8.py}).
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\appendix
+
+\section{AdamW baseline tuning}
+\label{app:adamw}
+
+In early runs the AdamW control's loss-versus-learning-rate curves were jagged, a sign of instability. We swept warmup
+fraction $\in\{0.1, 0.25\}$ and $\beta_2\in\{0.95, 0.99\}$ at 128w$\times$4L (\cref{fig:adamw}a). Best losses were 5.364
+(0.1, 0.95), 5.326 (0.1, 0.99), 5.276 (0.25, 0.95) and 5.260 (0.25, 0.99); all AdamW results use the last setting.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{figures/figA1_adamw_h9.pdf}
+\caption{(a) AdamW tuning at 128w$\times$4L. (b) Muon and NorMuon at 256w$\times$8L, 1k and 4k steps (mean over seeds).}
+\label{fig:adamw}
+\end{figure}
+
+\section{Telescoping sweep}
+\label{app:telescope}
+
+Following \citet{essential2025muon}, we ran a telescoping search over $(\eta,\lambda)$ for CompleteP + Muon: a $5\times5$
+grid at width 128, then $3\times3$ grids at widths 256 and 512, each centred on the previous best with half the log-spacing.
+The best $\log_2\eta$ moved $-4.75\to-5.62\to-5.19$ and the best $\log_2\lambda$ $-4.00\to-3.25\to-3.62$; the largest move
+between levels was 0.88 octaves. At both refined levels the best point lay on the edge of its $3\times3$ grid, so the search
+had not converged and these values are indicative only.
+
+\section{Per-seed results}
+\label{app:seeds}
+
+\begin{table}[h]
+\centering
+\caption{Width drift per seed at 1k steps (widths 128--1024, depth 4).}
+\small
+\begin{tabular}{lrrr}
+\toprule
+Rule & Seed & Drift & Implied exponent \\
+\midrule
+Muon-paper ($1/\md$) & 0 & $+0.03$ & $-0.97$ \\
+Muon-paper ($1/\md$) & 1 & $+0.05$ & $-0.95$ \\
+Spectral ($1/\sqrt{\md}$) & 0 & $-0.39$ & $-0.89$ \\
+Spectral ($1/\sqrt{\md}$) & 1 & $-0.32$ & $-0.82$ \\
+\bottomrule
+\end{tabular}
+\label{tab:seeds}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Optimal $\log_2\eta$ by depth per seed (width 128, 1k steps) and drift from a 4-layer base.}
+\small
+\begin{tabular}{llrrrrrrr}
+\toprule
+Variant & Seed & $L{=}2$ & 3 & 4 & 8 & 16 & 32 & Drift (from 4) \\
+\midrule
+CompleteP $\alpha=1$ & 0 & $-5.83$ & $-5.71$ & $-5.31$ & $-5.22$ & $-5.32$ & $-5.23$ & $+0.01$ \\
+CompleteP $\alpha=1$ & 1 & $-5.77$ & $-5.37$ & $-5.40$ & $-5.70$ & $-5.23$ & $-5.30$ & $+0.08$ \\
+$\mu$P only ($\alpha=0$) & 0 & $-5.83$ & $-5.46$ & $-5.40$ & $-5.37$ & $-5.35$ & $-5.31$ & $+0.03$ \\
+$\mu$P only ($\alpha=0$) & 1 & $-5.77$ & $-5.48$ & $-5.48$ & $-5.36$ & $-5.29$ & $-5.31$ & $+0.06$ \\
+CompleteP $\alpha=\tfrac12$ & 0 & $-5.83$ & $-5.54$ & $-5.09$ & $-4.92$ & $-4.59$ & $-4.45$ & $+0.23$ \\
+CompleteP $\alpha=\tfrac12$ & 1 & $-5.77$ & $-5.54$ & $-5.22$ & $-4.83$ & $-4.48$ & $-4.41$ & $+0.28$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}
